@@ -5,6 +5,9 @@
   const write = (id, value) => { $(id).textContent = String(value); };
   const clean = value => String(value || '').trim().toLowerCase();
   let current = [];
+  let demoAddress=null;
+  let demoSent=false;
+  const demoHash='662bc7c5a54656ca70b4c563a817d8427c24d23028f23d6fea8e00191a915b7d';
   let sortKey="name",sortDirection=1;
   const collator=new Intl.Collator("es",{sensitivity:"base",numeric:true});
   const account=u=>u.own?"Administrador":u.blocked?"Bloqueada":"No bloqueada";
@@ -68,13 +71,36 @@
     }
     throw new Error('Límite seguro de consulta.');
   }
+  async function findDemo() {
+    demoAddress=null;
+    for(const u of current){
+      if(!u.email)continue;
+      const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(clean(u.email)));
+      const hash=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
+      if(hash===demoHash){demoAddress=u.email;break;}
+    }
+    $('testEmail').disabled=!demoAddress||demoSent;
+  }
+  async function requestEmail(action) {
+    await requireAdmin();const {data,error}=await sp.auth.getSession();if(error||!data?.session?.access_token)throw new Error('Sesión requerida');
+    const res=await fetch('/.netlify/functions/cdl-marketing-test-email',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+data.session.access_token},body:JSON.stringify({action,recipient:demoAddress})});
+    const result=await res.json();if(!res.ok)throw new Error(result.error||'No confirmado');return result;
+  }
+  function showHistory(record) {
+    const body=$('historyRows');body.replaceChildren();
+    if(!record){write('historyStatus','Ningún envío registrado todavía.');return}
+    const tr=document.createElement('tr');cell(tr,record.recipient);
+    const td=cell(tr,record.subject);const detail=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Ver mensaje';detail.append(sum);const p=document.createElement('p');p.textContent=record.text;p.style.whiteSpace='pre-line';detail.append(p);td.append(detail);
+    cell(tr,new Date(record.acceptedAt||record.startedAt).toLocaleString('es-ES'));cell(tr,record.status==='accepted'?'Aceptado por Resend':'Pendiente de verificar');cell(tr,record.id||'—');body.append(tr);
+    demoSent=record.status==='accepted';$('testEmail').disabled=demoSent||!demoAddress;write('historyStatus',demoSent?'Envío aceptado y registrado. Recepción pendiente de confirmar.':'Hay un intento pendiente de confirmar.');
+  }
+  async function loadHistory(){try{const out=await requestEmail('history');showHistory(out.record)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}}
   async function sendTest() {
+    if(!demoAddress||demoSent)return;
     const button=$('testEmail');button.disabled=true;write('testEmailStatus','Enviando prueba interna a Resend…');
     try {
-      await requireAdmin();const {data,error}=await sp.auth.getSession();if(error||!data?.session?.access_token)throw new Error('Sesión requerida');
-      const res=await fetch('/.netlify/functions/cdl-marketing-test-email',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+data.session.access_token},body:JSON.stringify({recipient:'info@condinerolibre.com'})});
-      const result=await res.json();if(!res.ok||!result.id)throw new Error(result.error||'No confirmado');
-      write('testEmailStatus','Aceptado por Resend · ID: '+result.id+' · verifica recepción en Zoho.');
+      const result=await requestEmail('send');if(!result.id||!result.record)throw new Error('No confirmado');showHistory(result.record);
+      write('testEmailStatus','Aceptado por Resend y registrado · comprueba tu Gmail demo.');
     } catch(e){write('testEmailStatus','No confirmado: '+e.message+' · revisa Resend antes de reintentar.');button.disabled=false}
   }
   let busy = false;
@@ -88,7 +114,7 @@
         fetchRows('profiles','id,email,display_name,full_name,name,plan,subscription_status,blocked'),
         fetchRows('academy_subscriptions','user_id,status,access_until')
       ]);
-      const out = report(profiles, academy, id);current=out.users;renderTable();
+      const out = report(profiles, academy, id);current=out.users;renderTable();await findDemo();
       write('profiles',number.format(out.profiles));write('candidates',number.format(out.candidates));write('eligible','0');
       write('runStatus','Tabla actualizada · simulación finalizada · no se envió ningún correo.');
       write('log',new Date().toLocaleString('es-ES')+' · Perfiles visibles: '+out.profiles+' · Potenciales: '+out.candidates+' · Envíos permitidos: 0');
@@ -103,7 +129,7 @@
       $('crm').hidden=false;write('status','Administrador verificado · módulo comercial aislado');
       $('simulate').addEventListener('click',simulate);$('contactSearch').addEventListener('input',renderTable);$('tierFilter').addEventListener('change',renderTable);$('accountFilter').addEventListener('change',renderTable);
       document.querySelectorAll('.sort-head').forEach(b=>b.addEventListener('click',()=>{if(sortKey===b.dataset.sort)sortDirection*=-1;else{sortKey=b.dataset.sort;sortDirection=1}sortHeads();renderTable()}));sortHeads();$('testEmail').addEventListener('click',sendTest);
-      await simulate();
+      await simulate();await loadHistory();
     } catch (e) {
       current=[];$('crm').hidden=true;$('status').classList.add('error');
       write('status','Acceso reservado. Abre primero el Control Center con tu sesión de administrador.');

@@ -11,7 +11,14 @@
     "dev:dashboard": "npx --yes http-server \"modulo portal/cdl-portal/dashboard\" -p 8080 -c-1",
     "start": "npx --yes http-server -p 8080"
   },
-  "keywords": ["cdl", "portal", "admin"],
+  "keywords": [
+    "cdl",
+    "portal",
+    "admin"
+  ],
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "dependencies": {
+    "@netlify/blobs": "11.1.15"
+  }
 }
