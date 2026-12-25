@@ -5,6 +5,12 @@
   const write = (id, value) => { $(id).textContent = String(value); };
   const clean = value => String(value || '').trim().toLowerCase();
   let current = [];
+  let sortKey="name",sortDirection=1;
+  const collator=new Intl.Collator("es",{sensitivity:"base",numeric:true});
+  const account=u=>u.own?"Administrador":u.blocked?"Bloqueada":"No bloqueada";
+  const action=u=>u.own?"Excluir cuenta interna":u.blocked?"Excluir bloqueado":u.potential?"Validar consentimiento":"Sin envío";
+  const sortValue=u=>sortKey==="account"?account(u):sortKey==="action"?action(u):sortKey==="consent"?"No verificado":u[sortKey];
+  function sortHeads(){document.querySelectorAll(".sort-head").forEach(b=>{const active=b.dataset.sort===sortKey;b.parentElement.setAttribute("aria-sort",active?(sortDirection===1?"ascending":"descending"):"none");b.querySelector("span").textContent=active?(sortDirection===1?"↑":"↓"):"↕";});}
   function tierFor(p, academy) {
     const s = academy.get(p.id);
     // Display mirrors the existing Control Center; never changes plan or Radar access.
@@ -30,15 +36,16 @@
   function renderTable() {
     const body=$('contactRows'); body.replaceChildren();
     const q=clean($('contactSearch').value), tier=$('tierFilter').value;
-    const visible=current.filter(u=>(!q||clean(u.name+' '+u.email).includes(q))&&(!tier||u.tier===tier));
+    const accountState=$('accountFilter').value;
+    const visible=current.filter(u=>(!q||clean(u.name+' '+u.email).includes(q))&&(!tier||u.tier===tier)&&(!accountState||(accountState==='admin'?u.own:accountState==='blocked'?u.blocked:!u.blocked&&!u.own))).sort((a,b)=>sortDirection*collator.compare(String(sortValue(a)||''),String(sortValue(b)||'')));
     const fragment=document.createDocumentFragment();
     for (const u of visible) {
       const tr=document.createElement('tr');if(u.blocked)tr.className='blocked-row';
       cell(tr,u.name);cell(tr,u.email||'—');
       const level=cell(tr,'');const tag=document.createElement('span');tag.className='tier '+u.tier;tag.textContent=u.tier.charAt(0).toUpperCase()+u.tier.slice(1);level.append(tag);
-      cell(tr,u.own?'Administrador':u.blocked?'Bloqueada':'No bloqueada');
+      cell(tr,account(u));
       cell(tr,'No verificado','state-chip');
-      cell(tr,u.own?'Excluir cuenta interna':u.blocked?'Excluir bloqueado':u.potential?'Validar consentimiento':'Sin envío');
+      cell(tr,action(u));
       fragment.append(tr);
     }
     if(!visible.length){const tr=document.createElement('tr');const td=cell(tr,'No hay contactos visibles.');td.colSpan=6;fragment.append(tr)}
@@ -60,6 +67,15 @@
       rows.push(...data);if(data.length<500)return rows;
     }
     throw new Error('Límite seguro de consulta.');
+  }
+  async function sendTest() {
+    const button=$('testEmail');button.disabled=true;write('testEmailStatus','Enviando prueba interna a Resend…');
+    try {
+      await requireAdmin();const {data,error}=await sp.auth.getSession();if(error||!data?.session?.access_token)throw new Error('Sesión requerida');
+      const res=await fetch('/.netlify/functions/cdl-marketing-test-email',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+data.session.access_token},body:JSON.stringify({recipient:'info@condinerolibre.com'})});
+      const result=await res.json();if(!res.ok||!result.id)throw new Error(result.error||'No confirmado');
+      write('testEmailStatus','Aceptado por Resend · ID: '+result.id+' · verifica recepción en Zoho.');
+    } catch(e){write('testEmailStatus','No confirmado: '+e.message+' · revisa Resend antes de reintentar.');button.disabled=false}
   }
   let busy = false;
   async function simulate() {
@@ -85,7 +101,8 @@
     try {
       await requireAdmin();
       $('crm').hidden=false;write('status','Administrador verificado · módulo comercial aislado');
-      $('simulate').addEventListener('click',simulate);$('contactSearch').addEventListener('input',renderTable);$('tierFilter').addEventListener('change',renderTable);
+      $('simulate').addEventListener('click',simulate);$('contactSearch').addEventListener('input',renderTable);$('tierFilter').addEventListener('change',renderTable);$('accountFilter').addEventListener('change',renderTable);
+      document.querySelectorAll('.sort-head').forEach(b=>b.addEventListener('click',()=>{if(sortKey===b.dataset.sort)sortDirection*=-1;else{sortKey=b.dataset.sort;sortDirection=1}sortHeads();renderTable()}));sortHeads();$('testEmail').addEventListener('click',sendTest);
       await simulate();
     } catch (e) {
       current=[];$('crm').hidden=true;$('status').classList.add('error');
