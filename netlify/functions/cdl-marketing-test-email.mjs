@@ -7,24 +7,48 @@ const permitted='662bc7c5a54656ca70b4c563a817d8427c24d23028f23d6fea8e00191a915b7
 const json=(status,data)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 export default async function (request) {
   if(request.method!=='POST')return json(405,{error:'Método no permitido'});
-  if(!['https://condinerolibre.com','https://www.condinerolibre.com'].includes(request.headers.get('origin')))return json(403,{error:'Origen no autorizado'});
+  const operatorToken=request.headers.get('x-cdl-marketing-token');
+  const operator=Boolean(operatorToken);
+  if(operator&&!/^[a-f0-9]{64}$/.test(operatorToken))return json(401,{error:'Autorización no válida'});
+  if(!operator&&!['https://condinerolibre.com','https://www.condinerolibre.com'].includes(request.headers.get('origin')))return json(403,{error:'Origen no autorizado'});
   const authorization=request.headers.get('authorization');
-  if(!authorization?.startsWith('Bearer '))return json(401,{error:'Sesión requerida'});
+  if(!operator&&!authorization?.startsWith('Bearer '))return json(401,{error:'Sesión requerida'});
   try {
     let body;
     try{body=await request.json()}catch{return json(400,{error:'Solicitud incorrecta'})}
     const recipient=typeof body.recipient==='string'?body.recipient.trim().toLowerCase():'';
-    const headers={apikey:anon,Authorization:authorization};
+    const headers={apikey:anon,Authorization:operator?'Bearer '+anon:authorization};
     const get=path=>fetch(base+path,{headers,signal:AbortSignal.timeout(7000)});
-    const userResponse=await get('/auth/v1/user');if(!userResponse.ok)return json(401,{error:'Sesión no válida'});
-    const user=await userResponse.json();
-    if(typeof user.id!=='string'||!(/^[0-9a-f-]{36}$/i.test(user.id)))return json(401,{error:'Sesión no válida'});
-    const adminResponse=await get('/rest/v1/admin_users?select=user_id&user_id=eq.'+encodeURIComponent(user.id));
-    if(!adminResponse.ok)return json(403,{error:'Permiso no verificado'});
-    const admins=await adminResponse.json();
-    if(!Array.isArray(admins)||!admins.some(x=>x.user_id===user.id))return json(403,{error:'Acceso reservado a administradores'});
+    const operatorRPC=async(action,payload={})=>{
+      const response=await fetch(base+'/rest/v1/rpc/cdl_marketing_operator_api',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({p_token:operatorToken,p_action:action,p_payload:payload}),signal:AbortSignal.timeout(7000)});
+      if(!response.ok)throw new Error('Autorización comercial no válida');
+      return response.json();
+    };
+    let user,operatorDemo;
+    if(operator){
+      if(!['history','send-template-v2'].includes(body.action))return json(403,{error:'Operación no autorizada'});
+      try{operatorDemo=await operatorRPC('authorize_demo')}catch{return json(403,{error:'Acceso comercial no autorizado o cuenta excluida'})}
+      if(!operatorDemo?.allowed||typeof operatorDemo.recipient!=='string'||digest(operatorDemo.recipient)!==permitted)return json(403,{error:'Cuenta demo no verificada'});
+    }else{
+      const userResponse=await get('/auth/v1/user');if(!userResponse.ok)return json(401,{error:'Sesión no válida'});
+      user=await userResponse.json();
+      if(typeof user.id!=='string'||!(/^[0-9a-f-]{36}$/i.test(user.id)))return json(401,{error:'Sesión no válida'});
+      const adminResponse=await get('/rest/v1/admin_users?select=user_id&user_id=eq.'+encodeURIComponent(user.id));
+      if(!adminResponse.ok)return json(403,{error:'Permiso no verificado'});
+      const admins=await adminResponse.json();
+      if(!Array.isArray(admins)||!admins.some(x=>x.user_id===user.id))return json(403,{error:'Acceso reservado a administradores'});
+    }
     const syncHistory=async records=>{
       const accepted=records.filter(r=>r?.status==='accepted'&&r.id);
+      if(operator){
+        try{
+          for(const r of accepted){
+            const result=await operatorRPC('log_demo',{recipient:r.recipient,template_key:r.templateVersion===2?'demo-welcome-v2':'demo-welcome-v1',subject:r.subject,body_text:r.text,body_html:r.html||null,resend_id:r.id,sent_at:r.acceptedAt});
+            if(!result?.logged)return false;
+          }
+          return true;
+        }catch{return false;}
+      }
       if(!accepted.length){
         try{return (await get('/rest/v1/cdl_marketing_communications?select=id&limit=1')).ok}catch{return false;}
       }
@@ -47,9 +71,16 @@ export default async function (request) {
     if(body.action!=='send-template-v2'||!recipient||recipient.length>254||digest(recipient)!==permitted)return json(403,{error:'Solo se permite la dirección demo autorizada'});
     if(existing?.status==='accepted'){const records=[existing,previous].filter(Boolean);return json(200,{record:existing,records,id:existing.id,status:existing.status,supabaseSynced:await syncHistory(records)});}
     if(existing?.startedAt&&Date.now()-Date.parse(existing.startedAt)>23*60*60*1000)return json(409,{error:'Prueba anterior pendiente de verificar en Resend. No se reenviará automáticamente.'});
+    let profiles;
+    if(operator){
+      if(recipient!==operatorDemo.recipient)return json(403,{error:'Solo la cuenta demo autorizada'});
+      profiles=[{id:operatorDemo.user_id,email:operatorDemo.recipient}];
+      // Consultar de nuevo justo antes de iniciar el único envío permitido.
+      try{await operatorRPC('authorize_demo')}catch{return json(403,{error:'Cuenta excluida de comunicaciones'})}
+    }else{
     const profileResponse=await get('/rest/v1/profiles?select=id,email&email=eq.'+encodeURIComponent(recipient)+'&limit=2');
     if(!profileResponse.ok)return json(403,{error:'No se verificó la cuenta demo'});
-    const profiles=await profileResponse.json();
+    profiles=await profileResponse.json();
     if(!Array.isArray(profiles)||profiles.length!==1||digest(String(profiles[0].email).trim().toLowerCase())!==permitted)return json(403,{error:'No se encontró la cuenta demo registrada'});
     const preferenceResponse=await get('/rest/v1/cdl_marketing_contact_preferences?select=status&or=(email.eq.'+encodeURIComponent(recipient)+',user_id.eq.'+encodeURIComponent(profiles[0].id)+')');
     if(!preferenceResponse.ok)return json(503,{error:'No se verificaron las bajas de Supabase'});
@@ -57,6 +88,7 @@ export default async function (request) {
     if(!Array.isArray(preferences)||preferences.some(p=>p.status==='unsubscribed'))return json(403,{error:'Cuenta excluida de comunicaciones'});
     const historyReady=await get('/rest/v1/cdl_marketing_communications?select=id&limit=1');
     if(!historyReady.ok)return json(503,{error:'Historial Supabase no disponible; no se enviará el correo'});
+    }
     const subject='Tu primer paso en ConDineroLibre · diseño actualizado';
     const text="Hola, Pietro:\nGracias por formar parte de ConDineroLibre.\nTe invitamos a explorar Aprende, nuestra biblioteca de contenidos educativos para comprender mejor los mercados y gestionar el riesgo.\nDescubre CDL: https://condinerolibre.com/\nUn saludo,\nEquipo ConDineroLibre\nwww.condinerolibre.com\n¿Tienes alguna duda? Responde a este correo o escríbenos a info@condinerolibre.com.\nContenido educativo e informativo; no constituye asesoramiento financiero. El trading implica riesgo y los resultados pasados no garantizan resultados futuros.\nPara solicitar la baja de comunicaciones, responde indicando que deseas darte de baja.\n© ConDineroLibre. Todos los derechos reservados.\nPrueba interna de comunicación.";
     const html="<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#242424;text-align:left;width:100%;max-width:620px;margin:0;padding:16px 0\"><p style=\"margin:0 0 12px\">Hola, Pietro:</p><p style=\"margin:0 0 12px\">Gracias por formar parte de ConDineroLibre.</p><p style=\"margin:0 0 12px\">Te invitamos a explorar Aprende, nuestra biblioteca de contenidos educativos para comprender mejor los mercados y gestionar el riesgo.</p><p style=\"margin:0 0 18px\"><a href=\"https://condinerolibre.com/\" style=\"color:#247d36;text-decoration:underline;font-weight:600\">Descubre CDL</a></p><p style=\"margin:0 0 10px\">Un saludo,<br>Equipo ConDineroLibre</p><p style=\"margin:0 0 10px\"><a href=\"https://condinerolibre.com/\" style=\"color:#247d36\">www.condinerolibre.com</a></p><img src=\"https://condinerolibre.com/cursos/curso-de-trading-master-pro-profesional-academico/logocdl.png\" width=\"238\" alt=\"ConDineroLibre · Trading y libertad financiera\" style=\"display:block;width:238px;max-width:100%;height:auto;border:0;margin:8px 0 12px\"><p style=\"font-size:13px;margin:0 0 12px\">¿Tienes alguna duda? Responde a este correo o escríbenos a <a href=\"mailto:info@condinerolibre.com\" style=\"color:#247d36\">info@condinerolibre.com</a>.</p><div style=\"border-top:1px solid #ddd;padding-top:10px;color:#666;font-size:12px;line-height:1.5\"><p style=\"margin:0 0 6px\">Contenido educativo e informativo; no constituye asesoramiento financiero. El trading implica riesgo y los resultados pasados no garantizan resultados futuros.</p><p style=\"margin:0 0 6px\">Para solicitar la baja de comunicaciones, <a href=\"mailto:info@condinerolibre.com?subject=Solicitud%20de%20baja\" style=\"color:#555;text-decoration:underline\">responde indicando que deseas darte de baja</a>.</p><p style=\"margin:0\">© ConDineroLibre. Todos los derechos reservados.<br>Prueba interna de comunicación.</p></div></div>";
