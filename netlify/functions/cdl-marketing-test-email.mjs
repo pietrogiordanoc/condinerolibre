@@ -24,28 +24,30 @@ export default async function (request) {
     const admins=await adminResponse.json();
     if(!Array.isArray(admins)||!admins.some(x=>x.user_id===user.id))return json(403,{error:'Acceso reservado a administradores'});
     const store=getStore({name:'cdl-marketing-test-history',region:'eu-central-1',consistency:'strong'});
-    const recordKey='demo-welcome-v1';
+    const recordKey='demo-welcome-v2';
+    const previous=await store.get('demo-welcome-v1',{type:'json',consistency:'strong'});
     const existing=await store.get(recordKey,{type:'json',consistency:'strong'});
-    if(body.action==='history')return json(200,{record:existing||null});
-    if(body.action!=='send'||!recipient||recipient.length>254||digest(recipient)!==permitted)return json(403,{error:'Solo se permite la dirección demo autorizada'});
-    if(existing?.status==='accepted')return json(200,{record:existing,id:existing.id,status:existing.status});
+    if(body.action==='history')return json(200,{record:existing||null,records:[existing,previous].filter(Boolean)});
+    if(body.action!=='send-template-v2'||!recipient||recipient.length>254||digest(recipient)!==permitted)return json(403,{error:'Solo se permite la dirección demo autorizada'});
+    if(existing?.status==='accepted')return json(200,{record:existing,records:[existing,previous].filter(Boolean),id:existing.id,status:existing.status});
     if(existing?.startedAt&&Date.now()-Date.parse(existing.startedAt)>23*60*60*1000)return json(409,{error:'Prueba anterior pendiente de verificar en Resend. No se reenviará automáticamente.'});
     const profileResponse=await get('/rest/v1/profiles?select=id,email&email=eq.'+encodeURIComponent(recipient)+'&limit=2');
     if(!profileResponse.ok)return json(403,{error:'No se verificó la cuenta demo'});
     const profiles=await profileResponse.json();
     if(!Array.isArray(profiles)||profiles.length!==1||digest(String(profiles[0].email).trim().toLowerCase())!==permitted)return json(403,{error:'No se encontró la cuenta demo registrada'});
-    const subject='Tu primer paso en ConDineroLibre';
-    const text='Hola, Pietro:\nGracias por formar parte de ConDineroLibre.\nTe invitamos a explorar Aprende, nuestra biblioteca de contenidos educativos para comprender mejor los mercados y gestionar el riesgo.\nEntra en https://condinerolibre.com/ y conoce los recursos disponibles.\nUn saludo,\nEquipo ConDineroLibre\nPrueba interna de comunicación; no es una campaña comercial.';
+    const subject='Tu primer paso en ConDineroLibre · diseño actualizado';
+    const text="Hola, Pietro:\nGracias por formar parte de ConDineroLibre.\nTe invitamos a explorar Aprende, nuestra biblioteca de contenidos educativos para comprender mejor los mercados y gestionar el riesgo.\nDescubre CDL: https://condinerolibre.com/\nUn saludo,\nEquipo ConDineroLibre\nwww.condinerolibre.com\n¿Tienes alguna duda? Responde a este correo o escríbenos a info@condinerolibre.com.\nContenido educativo e informativo; no constituye asesoramiento financiero. El trading implica riesgo y los resultados pasados no garantizan resultados futuros.\nPara solicitar la baja de comunicaciones, responde indicando que deseas darte de baja.\n© ConDineroLibre. Todos los derechos reservados.\nPrueba interna de comunicación.";
+    const html="<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#242424;text-align:left;width:100%;max-width:620px;margin:0;padding:16px 0\"><p style=\"margin:0 0 12px\">Hola, Pietro:</p><p style=\"margin:0 0 12px\">Gracias por formar parte de ConDineroLibre.</p><p style=\"margin:0 0 12px\">Te invitamos a explorar Aprende, nuestra biblioteca de contenidos educativos para comprender mejor los mercados y gestionar el riesgo.</p><p style=\"margin:0 0 18px\"><a href=\"https://condinerolibre.com/\" style=\"color:#247d36;text-decoration:underline;font-weight:600\">Descubre CDL</a></p><p style=\"margin:0 0 10px\">Un saludo,<br>Equipo ConDineroLibre</p><p style=\"margin:0 0 10px\"><a href=\"https://condinerolibre.com/\" style=\"color:#247d36\">www.condinerolibre.com</a></p><img src=\"https://condinerolibre.com/cursos/curso-de-trading-master-pro-profesional-academico/logocdl.png\" width=\"238\" alt=\"ConDineroLibre · Trading y libertad financiera\" style=\"display:block;width:238px;max-width:100%;height:auto;border:0;margin:8px 0 12px\"><p style=\"font-size:13px;margin:0 0 12px\">¿Tienes alguna duda? Responde a este correo o escríbenos a <a href=\"mailto:info@condinerolibre.com\" style=\"color:#247d36\">info@condinerolibre.com</a>.</p><div style=\"border-top:1px solid #ddd;padding-top:10px;color:#666;font-size:12px;line-height:1.5\"><p style=\"margin:0 0 6px\">Contenido educativo e informativo; no constituye asesoramiento financiero. El trading implica riesgo y los resultados pasados no garantizan resultados futuros.</p><p style=\"margin:0 0 6px\">Para solicitar la baja de comunicaciones, <a href=\"mailto:info@condinerolibre.com?subject=Solicitud%20de%20baja\" style=\"color:#555;text-decoration:underline\">responde indicando que deseas darte de baja</a>.</p><p style=\"margin:0\">© ConDineroLibre. Todos los derechos reservados.<br>Prueba interna de comunicación.</p></div></div>";
     const startedAt=existing?.startedAt||new Date().toISOString();
-    const record={recipient,userId:profiles[0].id,subject,text,from:'ConDineroLibre <equipo@envios.condinerolibre.com>',replyTo:'info@condinerolibre.com',startedAt,status:'pending'};
+    const record={recipient,userId:profiles[0].id,subject,text,html,templateVersion:2,from:'ConDineroLibre <equipo@envios.condinerolibre.com>',replyTo:'info@condinerolibre.com',startedAt,status:'pending'};
     const secret=process.env.CDL_MARKETING_RESEND_API_KEY;if(!secret)return json(503,{error:'Clave de Resend no configurada en producción'});
     await store.setJSON(recordKey,record);
     const result=await fetch('https://api.resend.com/emails',{
-      method:'POST',headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json','Idempotency-Key':'cdl-marketing-demo-welcome-v1'},
-      body:JSON.stringify({from:'ConDineroLibre <equipo@envios.condinerolibre.com>',to:[recipient],reply_to:'info@condinerolibre.com',subject,text,html:'<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;color:#222;line-height:1.55"><h2 style="color:#137d4d">ConDineroLibre</h2><p>Hola, Pietro:</p><p>Gracias por formar parte de ConDineroLibre.</p><p>Te invitamos a explorar Aprende, nuestra biblioteca de contenidos educativos para comprender mejor los mercados y gestionar el riesgo.</p><p><a href="https://condinerolibre.com/" style="color:#137d4d">Descubre CDL</a></p><p>Un saludo,<br>Equipo ConDineroLibre</p><p style="font-size:12px;color:#666">Prueba interna de comunicación; no es una campaña comercial.</p></div>'}),signal:AbortSignal.timeout(9000)});
+      method:'POST',headers:{Authorization:'Bearer '+secret,'Content-Type':'application/json','Idempotency-Key':'cdl-marketing-demo-welcome-v2'},
+      body:JSON.stringify({from:'ConDineroLibre <equipo@envios.condinerolibre.com>',to:[recipient],reply_to:'info@condinerolibre.com',subject,text,html}),signal:AbortSignal.timeout(9000)});
     const data=await result.json().catch(()=>({}));if(!result.ok||typeof data.id!=='string')return json(502,{error:'Resend no confirmó el envío',providerStatus:result.status});
     const accepted={...record,id:data.id,status:'accepted',acceptedAt:new Date().toISOString()};
     await store.setJSON(recordKey,accepted);
-    return json(200,{id:data.id,status:'accepted',record:accepted});
+    return json(200,{id:data.id,status:'accepted',record:accepted,records:[accepted,previous].filter(Boolean)});
   } catch {return json(503,{error:'Resultado no confirmado. Consulta Resend antes de volver a intentar.'})}
 }

@@ -86,20 +86,25 @@
     const res=await fetch('/.netlify/functions/cdl-marketing-test-email',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+data.session.access_token},body:JSON.stringify({action,recipient:demoAddress})});
     const result=await res.json();if(!res.ok)throw new Error(result.error||'No confirmado');return result;
   }
-  function showHistory(record) {
+  function showHistory(records,currentRecord) {
     const body=$('historyRows');body.replaceChildren();
-    if(!record){write('historyStatus','Ningún envío registrado todavía.');return}
-    const tr=document.createElement('tr');cell(tr,record.recipient);
-    const td=cell(tr,record.subject);const detail=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Ver mensaje';detail.append(sum);const p=document.createElement('p');p.textContent=record.text;p.style.whiteSpace='pre-line';detail.append(p);td.append(detail);
-    cell(tr,new Date(record.acceptedAt||record.startedAt).toLocaleString('es-ES'));cell(tr,record.status==='accepted'?'Aceptado por Resend':'Pendiente de verificar');cell(tr,record.id||'—');body.append(tr);
-    demoSent=record.status==='accepted';$('testEmail').disabled=demoSent||!demoAddress;write('historyStatus',demoSent?'Envío aceptado y registrado. Recepción pendiente de confirmar.':'Hay un intento pendiente de confirmar.');
+    const entries=Array.isArray(records)?records:[currentRecord].filter(Boolean);
+    demoSent=currentRecord?.status==='accepted';
+    $('testEmail').disabled=demoSent||!demoAddress;
+    if(!entries.length){write('historyStatus','Ningún envío registrado todavía.');return}
+    for(const record of entries){
+      const tr=document.createElement('tr');cell(tr,record.recipient);
+      const td=cell(tr,record.subject);const detail=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Ver mensaje';detail.append(sum);const p=document.createElement('p');p.textContent=record.text;p.style.whiteSpace='pre-line';detail.append(p);td.append(detail);
+      cell(tr,new Date(record.acceptedAt||record.startedAt).toLocaleString('es-ES'));cell(tr,record.status==='accepted'?'Aceptado por Resend':'Pendiente de verificar');cell(tr,record.id||'—');body.append(tr);
+    }
+    write('historyStatus',entries.length+' comunicación(es) registrada(s). '+(demoSent?'Nueva prueba aceptada por Resend.':'Prueba de nuevo template disponible.'));
   }
-  async function loadHistory(){try{const out=await requestEmail('history');showHistory(out.record)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}}
+  async function loadHistory(){try{const out=await requestEmail('history');showHistory(out.records,out.record)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}}
   async function sendTest() {
     if(!demoAddress||demoSent)return;
     const button=$('testEmail');button.disabled=true;write('testEmailStatus','Enviando prueba interna a Resend…');
     try {
-      const result=await requestEmail('send');if(!result.id||!result.record)throw new Error('No confirmado');showHistory(result.record);
+      const result=await requestEmail('send-template-v2');if(!result.id||!result.record)throw new Error('No confirmado');showHistory(result.records,result.record);
       write('testEmailStatus','Aceptado por Resend y registrado · comprueba tu Gmail demo.');
     } catch(e){write('testEmailStatus','No confirmado: '+e.message+' · revisa Resend antes de reintentar.');button.disabled=false}
   }
