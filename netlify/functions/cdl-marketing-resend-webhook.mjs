@@ -25,7 +25,7 @@ export default async function (request){
   let event;try{event=JSON.parse(raw.toString('utf8'))}catch{return json(400,{error:'JSON no válido'})}
   if(!event||!event.data)return json(400,{error:'Evento no válido'});
   const type=event.type,data=event.data;
-  if(engagement.has(type)&&process.env.CDL_MARKETING_ENGAGEMENT_TRACKING_ALLOWED!=='true')return json(200,{ignored:'Tracking aún no habilitado'});
+  const isEngagement=engagement.has(type);
   let isInbound=type==='email.received';
   if(!outbound.has(type)&&!isInbound)return json(200,{ignored:'Evento ajeno al CRM'});
   if(isInbound){
@@ -40,7 +40,15 @@ export default async function (request){
     messageId:typeof data.message_id==='string'?data.message_id.slice(0,254):null,
     ...(isInbound?{inboundFrom:parseAddr(data.from).slice(0,254)}:{})};
   const store=getStore({name:'cdl-marketing-resend-events',region:'eu-central-1',consistency:'strong'});
-  const key='events/'+idHash(sid);const existing=await store.get(key,{type:'json',consistency:'strong'});
+  let prefix='events/';
+  if(isEngagement){
+    const demos=getStore({name:'cdl-marketing-test-history',region:'eu-central-1',consistency:'strong'});
+    const demo=await demos.get('demo-tracking-2026',{type:'json',consistency:'strong'});
+    if(demo?.status==='pending')return json(503,{error:'Prueba pendiente de confirmación'});
+    if(demo?.status!=='accepted'||demo.trackingAllowed!==true||demo.id!==data.email_id||!Array.isArray(data.to)||data.to.length!==1||parseAddr(data.to[0])!==demo.recipient)return json(200,{ignored:'Seguimiento sin autorización individual'});
+    prefix='demo-tracking/'+idHash(demo.id)+'/';
+  }
+  const key=prefix+idHash(sid);const existing=await store.get(key,{type:'json',consistency:'strong'});
   if(!existing)await store.setJSON(key,row);
   return json(200,{received:true,duplicate:Boolean(existing)});
  }catch{return json(503,{error:'No se confirmó almacenamiento; reintento requerido'});}

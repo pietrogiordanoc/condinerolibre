@@ -130,19 +130,24 @@
     }catch{return {ready:false,byId};}
   }
   let historyView=null;
-  async function showHistory(records,currentRecord,supabaseSynced) {
+  async function showHistory(records,currentRecord,supabaseSynced,demoTracking) {
     const body=$('historyRows');body.replaceChildren();
     const entries=(Array.isArray(records)?records:[currentRecord].filter(Boolean)).slice().sort((a,b)=>Date.parse(b.acceptedAt||b.startedAt)-Date.parse(a.acceptedAt||a.startedAt));
     demoSent=currentRecord?.status==='accepted';
     $('testEmail').disabled=demoSent||!demoAddress;
     if(!entries.length){write('historyStatus','Ningún envío registrado todavía.');return}
-    const metrics=await fetchHistoryMetrics(entries);historyView={entries,metrics,supabaseSynced};renderHistoryRows();
+    const metrics=await fetchHistoryMetrics(entries);
+    if(demoTracking?.complete===true&&entries.some(r=>r.id===demoTracking.id&&r.trackingAllowed===true&&r.templateKey==='demo-tracking-2026')){
+      const m=metrics.byId.get(demoTracking.id);
+      if(m){m.demoTrackingReady=true;const seen=new Set(m.events.map(e=>e.provider_event_id));for(const e of demoTracking.events||[]){if(e.resendId===demoTracking.id&&['email.opened','email.clicked'].includes(e.eventType)&&!seen.has(e.providerEventId)){seen.add(e.providerEventId);m.events.push({provider_event_id:e.providerEventId,event_type:e.eventType,occurred_at:e.occurredAt,click_target:e.clickTarget});}}}
+    }
+    historyView={entries,metrics,supabaseSynced};renderHistoryRows();
   }
   function renderHistoryRows(){
     if(!historyView)return;
     const {entries,metrics,supabaseSynced}=historyView,body=$('historyRows');body.replaceChildren();
     const raw=$('minOpens').value,minimum=raw===''?null:Number(raw);const order=$('historySort').value;
-    const measured=(record,type)=>{const m=metrics.byId.get(record.id);return metrics.ready&&m?.communication?.tracking_allowed===true?m.events.filter(e=>e.event_type===type).length:null};
+    const measured=(record,type)=>{const m=metrics.byId.get(record.id);return (m?.demoTrackingReady===true||(metrics.ready&&m?.communication?.tracking_allowed===true))?m.events.filter(e=>e.event_type===type).length:null};
     const shown=entries.filter(r=>minimum===null||(Number.isInteger(minimum)&&minimum>=0&&measured(r,'email.opened')!==null&&measured(r,'email.opened')>=minimum));
     if(order==='opens_desc'||order==='opens_asc'||order==='clicks_desc'){
       const type=order==='clicks_desc'?'email.clicked':'email.opened',sign=order==='opens_asc'?1:-1;
@@ -157,7 +162,7 @@
       const delivered=events.find(e=>e.event_type==='email.delivered');
       const opened=events.filter(e=>e.event_type==='email.opened');
       const clicked=events.filter(e=>e.event_type==='email.clicked');
-      const tracked=metrics.ready&&m.communication?.tracking_allowed===true;
+      const tracked=m.demoTrackingReady===true||(metrics.ready&&m.communication?.tracking_allowed===true);
       const interactions=[...opened,...clicked].sort((a,b)=>Date.parse(b.occurred_at)-Date.parse(a.occurred_at));
       cell(tr,date(m.communication?.sent_at||record.acceptedAt||record.startedAt));cell(tr,statuses[m.communication?.status||record.status]||'Pendiente de verificar');
       const deliveryState=m.communication?.status||record.status;
@@ -170,7 +175,7 @@
     }
     write('historyStatus',shown.length+' de '+entries.length+' comunicación(es) registrada(s). '+(supabaseSynced?'Historial sincronizado con Supabase.':'Sincronización Supabase pendiente. ')+(metrics.ready?' Eventos consultados; sin eventos no equivale a no lectura.':' Métricas aún no verificadas.'));
   }
-  async function loadHistory(){const button=$('refreshHistory');button.disabled=true;try{const out=await requestEmail('history');await showHistory(out.records,out.record,out.supabaseSynced)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}finally{button.disabled=false}}
+  async function loadHistory(){const button=$('refreshHistory');button.disabled=true;try{const out=await requestEmail('history');await showHistory(out.records,out.record,out.supabaseSynced,out.demoTracking)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}finally{button.disabled=false}}
   async function sendTest() {
     if(!demoAddress||demoSent)return;
     const button=$('testEmail');button.disabled=true;write('testEmailStatus','Enviando prueba interna a Resend…');
