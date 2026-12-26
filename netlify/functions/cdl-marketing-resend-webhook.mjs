@@ -47,6 +47,7 @@ export default async function (request){
     messageId:typeof data.message_id==='string'?data.message_id.slice(0,254):null,
     ...(isInbound?{inboundFrom:parseAddr(data.from).slice(0,254)}:{})};
   if(!isInbound&&validId(data.broadcast_id))row.broadcastId=data.broadcast_id;
+  if(type==='email.sent'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.broadcastId||'')&&Array.isArray(data.to)&&data.to.length===1){const recipient=parseAddr(data.to[0]);if(recipient.length<=254&&/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(recipient))row.recipient=recipient;}
   if(type==='email.complained'&&Array.isArray(data.to)&&data.to.length===1){
     const recipient=parseAddr(data.to[0]);
     if(recipient.length<=254&&/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(recipient))await recordOptout(recipient);
@@ -62,7 +63,7 @@ export default async function (request){
   }
   const key=prefix+idHash(sid);const existing=await store.get(key,{type:'json',consistency:'strong'});
   if(!existing)await store.setJSON(key,row);
-  else if(row.broadcastId&&!existing.broadcastId)await store.setJSON(key,{...existing,broadcastId:row.broadcastId});
+  else if(existing.resendId===row.resendId&&existing.eventType===row.eventType&&(!existing.broadcastId||existing.broadcastId===row.broadcastId)){const patch={};if(row.broadcastId&&!existing.broadcastId)patch.broadcastId=row.broadcastId;if(row.recipient&&!existing.recipient)patch.recipient=row.recipient;if(Object.keys(patch).length)await store.setJSON(key,{...existing,...patch});}
   return json(200,{received:true,duplicate:Boolean(existing)});
  }catch{return json(503,{error:'No se confirmó almacenamiento; reintento requerido'});}
 }
