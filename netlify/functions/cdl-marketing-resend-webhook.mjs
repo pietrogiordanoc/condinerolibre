@@ -1,5 +1,6 @@
 import {createHmac,createHash,timingSafeEqual} from 'node:crypto';
 import {getStore} from '@netlify/blobs';
+import {recordOptout} from '../lib/cdl-marketing-optout.mjs';
 const outbound=new Set(['email.sent','email.delivered','email.delivery_delayed','email.bounced','email.complained','email.failed','email.scheduled','email.suppressed','email.opened','email.clicked']);
 const engagement=new Set(['email.opened','email.clicked']);
 const json=(status,data)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
@@ -25,6 +26,12 @@ export default async function (request){
   let event;try{event=JSON.parse(raw.toString('utf8'))}catch{return json(400,{error:'JSON no válido'})}
   if(!event||!event.data)return json(400,{error:'Evento no válido'});
   const type=event.type,data=event.data;
+  if(type==='contact.updated'){
+    if(data.unsubscribed!==true)return json(200,{ignored:'Sin baja global'});
+    const recipient=parseAddr(data.email);
+    if(!recipient||recipient.length>254||!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(recipient))return json(400,{error:'Destinatario no válido'});
+    await recordOptout(recipient);return json(200,{received:true,optout:true});
+  }
   const isEngagement=engagement.has(type);
   let isInbound=type==='email.received';
   if(!outbound.has(type)&&!isInbound)return json(200,{ignored:'Evento ajeno al CRM'});
@@ -39,6 +46,11 @@ export default async function (request){
     bounceType:type==='email.bounced'?String(data.bounce?.type||'').slice(0,40):null,
     messageId:typeof data.message_id==='string'?data.message_id.slice(0,254):null,
     ...(isInbound?{inboundFrom:parseAddr(data.from).slice(0,254)}:{})};
+  if(!isInbound&&validId(data.broadcast_id))row.broadcastId=data.broadcast_id;
+  if(type==='email.complained'&&Array.isArray(data.to)&&data.to.length===1){
+    const recipient=parseAddr(data.to[0]);
+    if(recipient.length<=254&&/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(recipient))await recordOptout(recipient);
+  }
   const store=getStore({name:'cdl-marketing-resend-events',region:'eu-central-1',consistency:'strong'});
   let prefix='events/';
   if(isEngagement){
@@ -50,6 +62,7 @@ export default async function (request){
   }
   const key=prefix+idHash(sid);const existing=await store.get(key,{type:'json',consistency:'strong'});
   if(!existing)await store.setJSON(key,row);
+  else if(row.broadcastId&&!existing.broadcastId)await store.setJSON(key,{...existing,broadcastId:row.broadcastId});
   return json(200,{received:true,duplicate:Boolean(existing)});
  }catch{return json(503,{error:'No se confirmó almacenamiento; reintento requerido'});}
 }
