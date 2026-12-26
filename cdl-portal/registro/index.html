@@ -118,6 +118,10 @@
       font-weight:500;
       margin:0;
     }
+  
+    .marketing-pref { margin-top:18px;padding:12px;border:1px solid #333;border-radius:8px; }
+    .marketing-pref label { display:flex;gap:8px;align-items:flex-start;line-height:1.45;margin:8px 0; }
+    .marketing-pref input[type=checkbox] { width:17px;height:17px;flex-shrink:0;margin:2px 0 0;padding:0;accent-color:#22c55e; }
   </style>
 </head>
 
@@ -154,6 +158,12 @@
 
       <label>Contraseña</label>
       <input type="password" id="password" minlength="6" required />
+      <fieldset class="marketing-pref">
+        <legend>Comunicaciones opcionales</legend>
+        <label><input id="marketing-cdl" type="checkbox" /> Sí, quiero recibir novedades, artículos y ofertas de ConDineroLibre por email.</label>
+        <label><input id="marketing-affiliate" type="checkbox" disabled /> También quiero recibir promociones de colaboradores y afiliados de CDL.</label>
+        <small>Son preferencias voluntarias. Si debes verificar tu correo, confirma tu elección después en <a style="color:#7dd3fc" href="/cdl-portal/preferencias/">Preferencias de comunicación</a>. Puedes modificarla o darte de baja en cualquier momento. <a style="color:#7dd3fc" href="/contacto/privacidad.html">Privacidad</a>.</small>
+      </fieldset>
 
       <div style="margin-top:14px; display:flex; justify-content:center;">
         <div class="h-captcha"
@@ -270,6 +280,12 @@
       if (error) console.warn('No se pudo asociar el referido:', error.message);
     }
 
+    const marketingCdl = document.getElementById("marketing-cdl");
+    const marketingAffiliate = document.getElementById("marketing-affiliate");
+    marketingCdl.addEventListener("change", () => {
+      marketingAffiliate.disabled = !marketingCdl.checked;
+      if (!marketingCdl.checked) marketingAffiliate.checked = false;
+    });
     form.addEventListener("submit", async e => {
       e.preventDefault();
       btn.disabled = true;
@@ -319,6 +335,17 @@
       // Guardar teléfono/nombre explícitamente en el perfil (por si el trigger no conoce la columna phone)
       await saveProfileDetails(name, phone);
       await claimReferralFromSession();
+      if (marketingCdl.checked) {
+        try {
+          const { data: { session } } = await sb.auth.getSession();
+          if (session) {
+            const { error: consentError } = await sb.rpc("cdl_set_my_marketing_preferences", {
+              p_cdl: true, p_affiliate: marketingAffiliate.checked
+            });
+            if (consentError) console.warn("No se pudo guardar la preferencia comercial. Puede configurarse después.");
+          }
+        } catch { /* No interrumpir el registro si falla Marketing CRM. */ }
+      }
 
       // (Opcional) tu aviso Netlify
       notify(name,email);
