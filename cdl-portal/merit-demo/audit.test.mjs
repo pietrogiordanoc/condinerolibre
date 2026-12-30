@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {evaluate,fixture,sampleRules} from './audit.mjs';
+test('consistent sample meets illustrative objectives but cannot award',()=>{const r=evaluate(fixture());assert.equal(r.state,'eligible');assert.equal(r.awardAllowed,false);assert.equal(r.tradingDays,5)});
+test('in progress lacks target and minimum days',()=>assert.equal(evaluate(fixture('progress')).state,'progress'));
+test('intraday breach remains a failure after equity recovery',()=>assert.equal(evaluate(fixture('breach')).state,'failed'));
+test('gap prevents eligibility despite final profit',()=>{const r=evaluate(fixture('gap'));assert.equal(r.state,'review');assert.equal(r.met,false)});
+test('missing data cannot pass',()=>assert.equal(evaluate({}).state,'review'));
+test('no award even when all criteria passed',()=>{for(const scenario of ['consistent','progress','breach','gap'])assert.equal(evaluate(fixture(scenario)).awardAllowed,false)});
+test('large overall loss detected independently of daily loss',()=>{const d=fixture();d.days[1].equity[1]=9300;assert.equal(evaluate(d).state,'failed')});
+test('a late sample marks review',()=>{const d=fixture();d.days[0].maxGapMinutes=sampleRules.maxGapMinutes+1;assert.equal(evaluate(d).state,'review')});
