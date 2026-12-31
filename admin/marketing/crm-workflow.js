@@ -10,6 +10,7 @@
   let demoSent=false;
   const demoHash='662bc7c5a54656ca70b4c563a817d8427c24d23028f23d6fea8e00191a915b7d';
   let sortKey="name",sortDirection=1;
+  const contactPageSize=25;let contactPage=0;
   const collator=new Intl.Collator("es",{sensitivity:"base",numeric:true});
   const account=u=>u.own?"Administrador":u.blocked?"Bloqueada":"No bloqueada";
   const consentLabel=u=>u.consent==='unsubscribed'?'Baja comercial':u.consent==='subscribed'?'Consentimiento verificado':'No verificado';
@@ -47,7 +48,12 @@
     const accountState=$('accountFilter').value, consentState=$('consentFilter').value;
     const visible=current.filter(u=>(!q||clean(u.name+' '+u.email).includes(q))&&(!tier||u.tier===tier)&&(!consentState||u.consent===consentState)&&(!accountState||(accountState==='admin'?u.own:accountState==='blocked'?u.blocked:!u.blocked&&!u.own))).sort((a,b)=>sortDirection*collator.compare(String(sortValue(a)||''),String(sortValue(b)||'')));
     const fragment=document.createDocumentFragment();
-    for (const u of visible) {
+    const pages=Math.max(1,Math.ceil(visible.length/contactPageSize));
+    contactPage=Math.max(0,Math.min(contactPage,pages-1));
+    const pageStart=contactPage*contactPageSize;
+    $('contactPrev').disabled=contactPage===0;$('contactNext').disabled=contactPage>=pages-1;
+    write('contactPageStatus',visible.length?(pageStart+1)+'–'+Math.min(pageStart+contactPageSize,visible.length)+' de '+visible.length+' contactos':'0 contactos');
+    for (const u of visible.slice(pageStart,pageStart+contactPageSize)) {
       const tr=document.createElement('tr');if(u.blocked)tr.className='blocked-row';
       cell(tr,u.name);cell(tr,u.email||'—');
       const level=cell(tr,'');const tag=document.createElement('span');tag.className='tier '+u.tier;tag.textContent=u.tier.charAt(0).toUpperCase()+u.tier.slice(1);level.append(tag);
@@ -132,11 +138,11 @@
   async function fetchBroadcastHistory(){try{const {data,error}=await sp.from('cdl_marketing_communications').select('resend_id,recipient_email,template_key,subject,body_text,status,sent_at,created_at').like('template_key','resend-broadcast:%').order('created_at',{ascending:false}).limit(1000);if(error||!Array.isArray(data))throw new Error('Campañas no disponibles');return {ready:data.length<1000,records:data.filter(r=>r.resend_id).map(r=>({id:r.resend_id,recipient:r.recipient_email,subject:r.subject,text:r.body_text,status:r.status,acceptedAt:r.sent_at,startedAt:null,observedAt:r.created_at,nativeBroadcastId:r.template_key.slice('resend-broadcast:'.length),trackingAllowed:false}))};}catch{return {ready:false,records:[]};}}
   let historyView=null;
   async function showHistory(records,currentRecord,supabaseSynced,demoTracking) {
-    const body=$('historyRows');body.replaceChildren();
+    const body=$('historyRows');body.replaceChildren();$('campaignCards').replaceChildren();
     const native=await fetchBroadcastHistory();const entries=[...new Map([...native.records,...(Array.isArray(records)?records:[currentRecord].filter(Boolean))].map(r=>[r.id,r])).values()].sort((a,b)=>(Date.parse(b.acceptedAt||b.startedAt||b.observedAt)||0)-(Date.parse(a.acceptedAt||a.startedAt||a.observedAt)||0));
     demoSent=currentRecord?.status==='accepted';
     $('testEmail').disabled=demoSent||!demoAddress;
-    if(!entries.length){historyView=null;write('historyStatus',native.ready?'Ningún envío registrado todavía.':'Historial nativo no disponible.');return}
+    if(!entries.length){historyView=null;write('testCount','');write('historyStatus',native.ready?'Ningún envío registrado todavía.':'Historial nativo no disponible.');$('campaignCards').append(emptyState('No hay campañas registradas.'));return}
     const metrics=await fetchHistoryMetrics(entries);
     if(demoTracking?.complete===true&&entries.some(r=>r.id===demoTracking.id&&r.trackingAllowed===true&&r.templateKey==='demo-tracking-2026')){
       const m=metrics.byId.get(demoTracking.id);
@@ -144,19 +150,26 @@
     }
     historyView={entries,metrics,supabaseSynced,nativeReady:native.ready};renderHistoryRows();
   }
-  function renderHistoryRows(){
-    if(!historyView)return;
-    const {entries,metrics,supabaseSynced,nativeReady}=historyView,body=$('historyRows');body.replaceChildren();
+  const displayDate=v=>v?new Date(v).toLocaleString('es-ES'):'—';
+  const deliveryStatuses={accepted:'Aceptado por Resend',delivered:'Entregado',bounced:'Rebotado',failed:'Fallido',suppressed:'Suprimido',pending:'Pendiente',unknown:'No confirmado',cancelled:'Cancelado',sending:'Enviando'};
+  function emptyState(message){const p=document.createElement('p');p.className='empty-state';p.textContent=message;return p;}
+  function measured(record,type,metrics){
+    const m=metrics.byId.get(record.id);
+    return (m?.demoTrackingReady===true||(metrics.ready&&m?.communication?.tracking_allowed===true))?m.events.filter(e=>e.event_type===type).length:null;
+  }
+  function recipientFilter(records,metrics){
     const raw=$('minOpens').value,minimum=raw===''?null:Number(raw);const order=$('historySort').value;
-    const measured=(record,type)=>{const m=metrics.byId.get(record.id);return (m?.demoTrackingReady===true||(metrics.ready&&m?.communication?.tracking_allowed===true))?m.events.filter(e=>e.event_type===type).length:null};
-    const shown=entries.filter(r=>minimum===null||(Number.isInteger(minimum)&&minimum>=0&&measured(r,'email.opened')!==null&&measured(r,'email.opened')>=minimum));
+    const shown=records.filter(r=>minimum===null||(Number.isInteger(minimum)&&minimum>=0&&measured(r,'email.opened',metrics)!==null&&measured(r,'email.opened',metrics)>=minimum));
     if(order==='opens_desc'||order==='opens_asc'||order==='clicks_desc'){
       const type=order==='clicks_desc'?'email.clicked':'email.opened',sign=order==='opens_asc'?1:-1;
-      shown.sort((a,b)=>{const va=measured(a,type),vb=measured(b,type);if(va===null)return vb===null?0:1;if(vb===null)return -1;return sign*(va-vb);});
+      shown.sort((a,b)=>{const va=measured(a,type,metrics),vb=measured(b,type,metrics);if(va===null)return vb===null?0:1;if(vb===null)return -1;return sign*(va-vb);});
     }
-    const date=v=>v?new Date(v).toLocaleString('es-ES'):'—';
-    const statuses={accepted:'Aceptado por Resend',delivered:'Entregado',bounced:'Rebotado',failed:'Fallido',suppressed:'Suprimido',pending:'Pendiente',unknown:'No confirmado',cancelled:'Cancelado',sending:'Enviando'};
-    for(const record of shown){
+    return shown;
+  }
+  function renderRecipientRows(records,body,metrics){
+    const date=displayDate,statuses=deliveryStatuses;
+    body.replaceChildren();
+    for(const record of records){
       const tr=document.createElement('tr');cell(tr,record.recipient);
       const td=cell(tr,record.subject);const detail=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Ver mensaje';detail.append(sum);const p=document.createElement('p');p.textContent=record.text;p.style.whiteSpace='pre-line';detail.append(p);td.append(detail);
       const m=metrics.byId.get(record.id)||{communication:null,events:[]};const events=m.events;
@@ -174,7 +187,66 @@
       if(tracked&&clicked.length){const d=document.createElement('details');const label=document.createElement('summary');label.textContent='Ver clics';d.append(label);for(const e of clicked){const line=document.createElement('p');line.className='mini';line.textContent=date(e.occurred_at)+' · '+(e.click_target||'Enlace');d.append(line)}clickCell.append(d)}
       cell(tr,tracked&&interactions[0]?date(interactions[0].occurred_at):'—','metrics-muted');ledgerCell(tr,'gray','—','Respuesta automática pendiente de conectar');cell(tr,record.id||'—');body.append(tr);
     }
-    write('historyStatus',shown.length+' de '+entries.length+' comunicación(es) registrada(s). '+(supabaseSynced?'Historial sincronizado con Supabase.':'Sincronización Supabase pendiente. ')+(metrics.ready?' Eventos consultados; sin eventos no equivale a no lectura.':' Métricas aún no verificadas.')+(nativeReady?' Campañas nativas consultadas.':' Campañas nativas no verificadas completamente.'));
+    if(!records.length){const tr=document.createElement('tr');const td=cell(tr,'No hay destinatarios que coincidan con el filtro.');td.colSpan=10;body.append(tr);}
+  }
+  function campaignMetrics(records,metrics){
+    const totals={delivered:0,errors:0,pending:0,opened:0,clicked:0,measuredOpen:0,measuredClick:0};
+    for(const r of records){
+      const m=metrics.byId.get(r.id),status=m?.communication?.status||r.status;
+      if(['bounced','failed','suppressed','cancelled'].includes(status))totals.errors++;
+      else if(status==='delivered'||m?.events.some(e=>e.event_type==='email.delivered'))totals.delivered++;
+      else totals.pending++;
+      const open=measured(r,'email.opened',metrics),click=measured(r,'email.clicked',metrics);
+      if(open!==null){totals.opened+=open;totals.measuredOpen++}
+      if(click!==null){totals.clicked+=click;totals.measuredClick++}
+    }
+    return totals;
+  }
+  function stat(container,label,value,small=''){
+    const block=document.createElement('div');block.className='campaign-stat';
+    const strong=document.createElement('strong');strong.textContent=value;block.append(strong);
+    const caption=document.createElement('span');caption.textContent=label;block.append(caption);
+    if(small){const note=document.createElement('small');note.textContent=small;block.append(note)}
+    container.append(block);
+  }
+  function renderCampaignCard(id,records,metrics,wasOpen){
+    const block=document.createElement('details');block.className='campaign-block';block.dataset.broadcastId=id;
+    const summary=document.createElement('summary');const heading=document.createElement('div');heading.className='campaign-heading';
+    const label=document.createElement('div');const title=document.createElement('h3');title.textContent=records[0].subject||'Campaña sin asunto';label.append(title);
+    const dates=records.map(r=>metrics.byId.get(r.id)?.communication?.sent_at||r.acceptedAt||r.startedAt).filter(v=>v&&Number.isFinite(Date.parse(v))).sort((a,b)=>Date.parse(a)-Date.parse(b));
+    const subtitle=document.createElement('p');subtitle.className='mini';subtitle.textContent=dates.length?'Envío: '+displayDate(dates[0]):'Fecha de envío no registrada';label.append(subtitle);heading.append(label);
+    const toggle=document.createElement('span');toggle.className='campaign-toggle';toggle.textContent='Detalle';heading.append(toggle);summary.append(heading);
+    const totals=campaignMetrics(records,metrics),stats=document.createElement('div');stats.className='campaign-stats';
+    stat(stats,'Destinatarios',number.format(records.length));
+    stat(stats,'Entregados',number.format(totals.delivered));
+    stat(stats,'No entregados',number.format(totals.errors));
+    stat(stats,'Sin confirmación',number.format(totals.pending));
+    stat(stats,'Aperturas',totals.measuredOpen?number.format(totals.opened):'—',totals.measuredOpen&&totals.measuredOpen<records.length?'Medidos: '+totals.measuredOpen+'/'+records.length:'');
+    stat(stats,'Clics',totals.measuredClick?number.format(totals.clicked):'—',totals.measuredClick&&totals.measuredClick<records.length?'Medidos: '+totals.measuredClick+'/'+records.length:'');
+    summary.append(stats);block.append(summary);
+    const renderDetail=()=>{
+      if(block.querySelector('.campaign-detail'))return;
+      const content=$('campaignDetailTemplate').content.cloneNode(true);
+      const subset=recipientFilter(records,metrics);
+      content.querySelector('.detail-count').textContent=subset.length+' de '+records.length+' destinatarios · métricas agregadas arriba sin filtros.';
+      renderRecipientRows(subset,content.querySelector('tbody'),metrics);block.append(content);
+    };
+    block.addEventListener('toggle',()=>{if(block.open)renderDetail();});
+    if(wasOpen){block.open=true;renderDetail()}
+    return block;
+  }
+  function renderHistoryRows(){
+    if(!historyView)return;
+    const {entries,metrics,supabaseSynced,nativeReady}=historyView,container=$('campaignCards');
+    const open=new Set([...container.querySelectorAll('details.campaign-block[open]')].map(el=>el.dataset.broadcastId));
+    container.replaceChildren();
+    const groups=new Map(),tests=[];
+    for(const r of entries){if(r.nativeBroadcastId){if(!groups.has(r.nativeBroadcastId))groups.set(r.nativeBroadcastId,[]);groups.get(r.nativeBroadcastId).push(r);}else{tests.push(r)}}
+    for(const [id,records] of groups)container.append(renderCampaignCard(id,records,metrics,open.has(id)));
+    if(!groups.size)container.append(emptyState(nativeReady?'No hay campañas registradas.':'No se pudieron verificar las campañas.'));
+    const shown=recipientFilter(tests,metrics);
+    write('testCount','('+tests.length+')');renderRecipientRows(shown,$('historyRows'),metrics);
+    write('historyStatus',groups.size+' campaña(s) · '+(entries.length-tests.length)+' destinatario(s) de campañas. '+(supabaseSynced?'Historial sincronizado con Supabase.':'Sincronización Supabase pendiente. ')+(metrics.ready?' Eventos consultados; sin eventos no equivale a no lectura.':' Métricas aún no verificadas.')+(nativeReady?' Campañas nativas consultadas.':' Campañas nativas no verificadas completamente.'));
   }
   async function loadHistory(){const button=$('refreshHistory');button.disabled=true;try{const out=await requestEmail('history');await showHistory(out.records,out.record,out.supabaseSynced,out.demoTracking)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}finally{button.disabled=false}}
   async function sendTest() {
@@ -212,8 +284,18 @@
     try {
       await requireAdmin();
       $('crm').hidden=false;write('status','Administrador verificado · módulo comercial aislado');
-      $('simulate').addEventListener('click',simulate);$('contactSearch').addEventListener('input',renderTable);$('tierFilter').addEventListener('change',renderTable);$('accountFilter').addEventListener('change',renderTable);$('consentFilter').addEventListener('change',renderTable);
-      document.querySelectorAll('.sort-head').forEach(b=>b.addEventListener('click',()=>{if(sortKey===b.dataset.sort)sortDirection*=-1;else{sortKey=b.dataset.sort;sortDirection=1}sortHeads();renderTable()}));sortHeads();$('testEmail').addEventListener('click',sendTest);$('refreshHistory').addEventListener('click',loadHistory);$('minOpens').addEventListener('input',renderHistoryRows);$('historySort').addEventListener('change',renderHistoryRows);
+      const activateTab=tab=>{
+        const isCampaign=tab==='campaign';
+        for(const [name,active] of [['campaign',isCampaign],['audience',!isCampaign]]){$(name+'Tab').setAttribute('aria-selected',String(active));$(name+'Tab').tabIndex=active?0:-1;$(name+'Panel').hidden=!active;}
+      };
+      for(const name of ['campaign','audience']){
+        $(name+'Tab').addEventListener('click',()=>activateTab(name));
+        $(name+'Tab').addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?'campaign':e.key==='End'?'audience':name==='campaign'?'audience':'campaign';activateTab(next);$(next+'Tab').focus();}});
+      }
+      const resetPage=()=>{contactPage=0;renderTable()};
+      $('simulate').addEventListener('click',simulate);$('contactSearch').addEventListener('input',resetPage);$('tierFilter').addEventListener('change',resetPage);$('accountFilter').addEventListener('change',resetPage);$('consentFilter').addEventListener('change',resetPage);
+      $('contactPrev').addEventListener('click',()=>{contactPage--;renderTable()});$('contactNext').addEventListener('click',()=>{contactPage++;renderTable()});
+      document.querySelectorAll('.sort-head').forEach(b=>b.addEventListener('click',()=>{if(sortKey===b.dataset.sort)sortDirection*=-1;else{sortKey=b.dataset.sort;sortDirection=1}sortHeads();resetPage()}));sortHeads();$('testEmail').addEventListener('click',sendTest);$('refreshHistory').addEventListener('click',loadHistory);$('minOpens').addEventListener('input',renderHistoryRows);$('historySort').addEventListener('change',renderHistoryRows);
       await simulate();await loadHistory();
     } catch (e) {
       current=[];$('crm').hidden=true;$('status').classList.add('error');
