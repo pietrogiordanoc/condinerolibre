@@ -19,30 +19,62 @@ const preferences=[
  {email:profiles[61].email,status:'subscribed',source:'owner_email_attestation_other',consent_at:null},
  {email:profiles[62].email,status:'subscribed',source:'owner_email_attestation',consent_at:''}
 ];
-const fixture={profiles,academy_subscriptions:[],cdl_marketing_contact_preferences:preferences,cdl_marketing_communications:campaigns,cdl_marketing_events:[]};
+const ledgerDemo={resend_id:'demo1',recipient_email:'demo@example.invalid',template_key:'demo-welcome-v2',subject:'Prueba interna',body_text:'Hola',status:'accepted',sent_at:'2026-12-31T15:00:00Z',created_at:'2026-12-31T15:00:00Z'};
+const fixture={profiles,academy_subscriptions:[],cdl_marketing_contact_preferences:preferences,cdl_marketing_communications:[...campaigns,ledgerDemo],cdl_marketing_events:[]};
+const bulk=Array.from({length:109},(_,i)=>({...campaigns[i<52?0:3],resend_id:'bulk-'+i,recipient_email:'bulk'+i+'@example.invalid',status:i<105?'delivered':i<107?'bounced':'accepted',tracking_allowed:true}));
+const bulkEvents=Array.from({length:247},(_,i)=>({provider_event_id:'event-'+String(i).padStart(3,'0'),resend_id:'bulk-'+(i%109),event_type:i<105?'email.delivered':i<200?'email.opened':'email.clicked',occurred_at:'2026-12-31T15:01:00Z'}));
+const fullFixture={...fixture,cdl_marketing_communications:[...bulk,...Array.from({length:5},(_,i)=>({...ledgerDemo,resend_id:'demo'+(i+1),template_key:'demo-'+i}))],cdl_marketing_events:bulkEvents};
 const server=http.createServer((req,res)=>{const file=files[new URL(req.url,'http://localhost').pathname];if(file){res.writeHead(200,{'Content-Type':file[0]});res.end(file[1]);}else{res.writeHead(404);res.end();}});
 async function run(){
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'/usr/bin/chromium',headless:true,args:['--no-sandbox']});
  try{
  for(const viewport of [{width:1280,height:800},{width:390,height:844}]){
+   for(const demoMode of ['normal','slow','failure']){
    const page=await browser.newPage({viewport});
    const errors=[];page.on('pageerror',err=>errors.push(err.message));
    await page.route('**/*',async route=>{
      const url=new URL(route.request().url());
      if(url.hostname==='cdn.jsdelivr.net')return route.fulfill({body:'',contentType:'application/javascript'});
-     if(url.pathname==='/admin/dashboard/admin-config.js')return route.fulfill({body:`window.sp={auth:{getUser:async()=>({data:{user:{id:'person-0'}}}),getSession:async()=>({data:{session:{access_token:'synthetic'}}})},from:table=>{const state={};const query={select(fields){state.fields=fields;return query},eq(){return query},maybeSingle:async()=>({data:{user_id:'person-0'}}),order(){return query},range:async()=>({data:window.fixture[table]||[]}),in(){return query},like(){return query},limit:async()=>({data:window.fixture[table]||[]}),then(resolve){return Promise.resolve({data:table==='cdl_marketing_communications'?window.fixture[table].map(r=>({...r,tracking_allowed:r.resend_id==='campaign-0'})):window.fixture[table]||[]}).then(resolve)}};return query}};`,contentType:'application/javascript'});
+     if(url.pathname==='/admin/dashboard/admin-config.js')return route.fulfill({body:`window.sp={auth:{getUser:async()=>({data:{user:{id:'person-0'}}}),getSession:async()=>({data:{session:{access_token:'synthetic'}}})},from:table=>{const state={};const query={select(fields){state.fields=fields;return query},eq(){return query},maybeSingle:async()=>({data:{user_id:'person-0'}}),order(){return query},range:async(start,end)=>({data:(window.fixture[table]||[]).filter(r=>!state.ids||state.ids.includes(r.resend_id)).slice(start,end+1)}),in(field,ids){state.ids=ids;return query},like(){return query},limit:async()=>({data:window.fixture[table]||[]}),then(resolve){return Promise.resolve({data:table==='cdl_marketing_communications'?window.fixture[table].filter(r=>!state.ids||state.ids.includes(r.resend_id)).map(r=>({...r,tracking_allowed:r.tracking_allowed===true||r.resend_id==='campaign-0'})):window.fixture[table]||[]}).then(resolve)}};return query}};`,contentType:'application/javascript'});
      if(url.pathname==='/.netlify/functions/cdl-marketing-test-email'){
        assert.equal(route.request().postDataJSON().action,'history');
+       if(demoMode==='slow')return; // pending indefinitely: app timeout must handle it
+       if(demoMode==='failure')return route.fulfill({status:503,json:{error:'Demo offline'}});
        return route.fulfill({json:{records:demos,record:demos[0],supabaseSynced:true}});
      }
      if(url.hostname==='127.0.0.1')return route.continue();
      return route.abort();
    });
-   await page.addInitScript(f=>{window.fixture=f},fixture);
+   await page.addInitScript(f=>{window.fixture=f},demoMode==='normal'?fixture:fullFixture);
    await page.goto('http://127.0.0.1:'+server.address().port);
    await page.locator('.campaign-block').first().waitFor();
    assert.equal(await page.locator('.campaign-block').count(),2);
+   await page.waitForFunction(()=>!document.getElementById('refreshHistory').disabled,{},{timeout:2000});
+   if(demoMode!=='normal'){
+     assert.match(await page.locator('#historyStatus').innerText(),/2 campaña\(s\) · 109 destinatario\(s\)/);
+     assert.match(await page.locator('#historyStatus').innerText(),/Eventos consultados/);
+     assert.equal(await page.locator('.campaign-block').first().locator('.campaign-stat strong').first().innerText(),'52');
+     assert.equal(await page.locator('.campaign-block').last().locator('.campaign-stat strong').first().innerText(),'57');
+     await page.locator('#testSection > summary').click();
+     assert.equal(await page.locator('#historyRows tr').count(),5);
+     if(demoMode==='slow'){
+       assert.match(await page.locator('#demoHistoryStatus').innerText(),/Consultando historial adicional/);
+       await page.waitForFunction(()=>document.getElementById('demoHistoryStatus').textContent.includes('no disponible'),{},{timeout:11000});
+       assert.equal(await page.locator('#refreshHistory').isEnabled(),true);
+     }else{
+       await page.waitForFunction(()=>document.getElementById('demoHistoryStatus').textContent.includes('no disponible'));
+     }
+     await page.locator('#refreshHistory').click();
+     await page.waitForFunction(()=>!document.getElementById('refreshHistory').disabled,{},{timeout:2000});
+     assert.equal(await page.locator('.campaign-block').count(),2);
+     assert.equal(await page.locator('#eligible').innerText(),'0');
+     assert.equal(await page.locator('#testEmail').isDisabled(),true);
+     assert.deepEqual(errors,[]);
+     console.log('PASS',viewport.width+'×'+viewport.height,demoMode,'114 ledger records, 109 campaign recipients, 247 events, independent refresh');
+     await page.close();
+     continue;
+   }
    assert.equal(await page.locator('.campaign-block[open]').count(),0);
    assert.equal(await page.locator('.campaign-detail').count(),0);
    assert.equal(await page.locator('#audiencePanel').isVisible(),false);
@@ -94,6 +126,7 @@ async function run(){
    assert.deepEqual(errors,[]);
    console.log('PASS',viewport.width+'×'+viewport.height,'campaign blocks, collapse, metrics, filters, demo separation, tabs, pagination, responsive');
    await page.close();
+ }
  }
  }finally{await browser.close();server.close()}
 }
