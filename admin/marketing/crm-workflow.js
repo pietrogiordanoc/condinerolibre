@@ -7,7 +7,7 @@
   let current = [];
   let preferencesReady=false, optoutBusy=false;
   let demoAddress=null;
-  let demoSent=false;
+  let demoSent=false,demoHistoryVerified=false;
   const demoHash='662bc7c5a54656ca70b4c563a817d8427c24d23028f23d6fea8e00191a915b7d';
   let sortKey="name",sortDirection=1;
   const contactPageSize=25;let contactPage=0;
@@ -107,11 +107,19 @@
       const hash=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
       if(hash===demoHash&&u.consent!=='unsubscribed'){demoAddress=u.email;break;}
     }
-    $('testEmail').disabled=!demoAddress||demoSent;
+    $('testEmail').disabled=!demoAddress||demoSent||!demoHistoryVerified;
   }
-  async function requestEmail(action) {
+  // A slow service must never leave the CRM in a permanent loading state.
+  function bounded(task,ms=8000){
+    const controller=new AbortController();let timer;
+    return Promise.race([Promise.resolve().then(()=>task(controller.signal)),new Promise((_,reject)=>{
+      timer=setTimeout(()=>{controller.abort();reject(new Error('Tiempo de consulta agotado'));},ms);
+    })]).finally(()=>clearTimeout(timer));
+  }
+  const abortable=(query,signal)=>signal&&typeof query.abortSignal==='function'?query.abortSignal(signal):query;
+  async function requestEmail(action,signal) {
     await requireAdmin();const {data,error}=await sp.auth.getSession();if(error||!data?.session?.access_token)throw new Error('Sesión requerida');
-    const res=await fetch('/.netlify/functions/cdl-marketing-test-email',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+data.session.access_token},body:JSON.stringify({action,recipient:demoAddress})});
+    const res=await fetch('/.netlify/functions/cdl-marketing-test-email',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+data.session.access_token},body:JSON.stringify({action,recipient:demoAddress}),signal});
     const result=await res.json();if(!res.ok)throw new Error(result.error||'No confirmado');return result;
   }
   function ledgerCell(row,color,label,description) {
@@ -119,17 +127,17 @@
     const dot=document.createElement('i');dot.setAttribute('aria-hidden','true');span.append(dot);
     const value=document.createElement('span');value.textContent=label;span.append(value);td.append(span);return td;
   }
-  async function fetchHistoryMetrics(records) {
+  async function fetchHistoryMetrics(records,signal) {
     const ids=[...new Set(records.map(r=>r.id).filter(Boolean))];
     if(!ids.length)return {ready:true,byId:new Map()};
     const byId=new Map(ids.map(id=>[id,{events:[],communication:null}]));
     try{
-      const primary=await sp.from('cdl_marketing_communications').select('resend_id,status,tracking_allowed,sent_at').in('resend_id',ids);
+      const primary=await abortable(sp.from('cdl_marketing_communications').select('resend_id,status,tracking_allowed,sent_at').in('resend_id',ids),signal);
       if(primary.error||!Array.isArray(primary.data))throw new Error('Bitácora no disponible');
       for(const row of primary.data){if(byId.has(row.resend_id))byId.get(row.resend_id).communication=row;}
       let complete=false;
       for(let offset=0;offset<10000;offset+=500){
-        const {data,error}=await sp.from('cdl_marketing_events').select('provider_event_id,resend_id,event_type,occurred_at,click_target').in('resend_id',ids).order('provider_event_id').range(offset,offset+499);
+        const {data,error}=await abortable(sp.from('cdl_marketing_events').select('provider_event_id,resend_id,event_type,occurred_at,click_target').in('resend_id',ids).order('provider_event_id').range(offset,offset+499),signal);
         if(error||!Array.isArray(data))throw new Error('Eventos no disponibles');
         for(const row of data){if(byId.has(row.resend_id))byId.get(row.resend_id).events.push(row);}
         if(data.length<500){complete=true;break;}
@@ -137,27 +145,68 @@
       return {ready:complete,byId};
     }catch{return {ready:false,byId};}
   }
-  async function fetchBroadcastHistory(){try{const {data,error}=await sp.from('cdl_marketing_communications').select('resend_id,recipient_email,template_key,subject,body_text,status,sent_at,created_at').like('template_key','resend-broadcast:%').order('created_at',{ascending:false}).limit(1000);if(error||!Array.isArray(data))throw new Error('Campañas no disponibles');return {ready:data.length<1000,records:data.filter(r=>r.resend_id).map(r=>({id:r.resend_id,recipient:r.recipient_email,subject:r.subject,text:r.body_text,status:r.status,acceptedAt:r.sent_at,startedAt:null,observedAt:r.created_at,nativeBroadcastId:r.template_key.slice('resend-broadcast:'.length),trackingAllowed:false}))};}catch{return {ready:false,records:[]};}}
-  let historyView=null;
-  async function showHistory(records,currentRecord,supabaseSynced,demoTracking) {
-    const body=$('historyRows');body.replaceChildren();$('campaignCards').replaceChildren();
-    const native=await fetchBroadcastHistory();const entries=[...new Map([...native.records,...(Array.isArray(records)?records:[currentRecord].filter(Boolean))].map(r=>[r.id,r])).values()].sort((a,b)=>(Date.parse(b.acceptedAt||b.startedAt||b.observedAt)||0)-(Date.parse(a.acceptedAt||a.startedAt||a.observedAt)||0));
-    demoSent=currentRecord?.status==='accepted';
-    $('testEmail').disabled=demoSent||!demoAddress;
-    if(!entries.length){historyView=null;write('testCount','');write('historyStatus',native.ready?'Ningún envío registrado todavía.':'Historial nativo no disponible.');$('campaignCards').append(emptyState('No hay campañas registradas.'));return}
-    const metrics=await fetchHistoryMetrics(entries);
+  async function fetchLedger(signal){
+    const {data,error}=await abortable(sp.from('cdl_marketing_communications')
+      .select('resend_id,recipient_email,template_key,subject,body_text,status,sent_at,created_at,tracking_allowed')
+      .order('created_at',{ascending:false}).limit(1000),signal);
+    if(error||!Array.isArray(data))throw new Error('Bitácora no disponible');
+    return {ready:data.length<1000,records:data.filter(r=>r.resend_id).map(r=>({
+      id:r.resend_id,recipient:r.recipient_email,subject:r.subject,text:r.body_text,status:r.status,
+      acceptedAt:r.sent_at,startedAt:null,observedAt:r.created_at,templateKey:r.template_key,
+      nativeBroadcastId:r.template_key?.startsWith('resend-broadcast:')?r.template_key.slice('resend-broadcast:'.length):null,
+      trackingAllowed:r.tracking_allowed===true
+    }))};
+  }
+  let historyView=null, ledger={records:[],metrics:{ready:false,byId:new Map()},ready:false,loading:true,failed:false};
+  let demo={records:[],metrics:{ready:false,byId:new Map()},state:'loading'};
+  let demoGeneration=0;
+  const sortRecent=(a,b)=>(Date.parse(b.acceptedAt||b.startedAt||b.observedAt)||0)-(Date.parse(a.acceptedAt||a.startedAt||a.observedAt)||0);
+  function refreshHistoryView(){
+    const entries=[...new Map([...demo.records,...ledger.records].map(r=>[r.id||r.templateKey,r])).values()].sort(sortRecent);
+    const byId=new Map();
+    for(const source of [demo.metrics,ledger.metrics]){
+      for(const [id,m] of source.byId){const previous=byId.get(id);byId.set(id,{...m,ready:source.ready,demoTrackingReady:previous?.demoTrackingReady||m.demoTrackingReady,
+        events:[...new Map([...(previous?.events||[]),...m.events].map(e=>[e.provider_event_id,e])).values()]});}
+    }
+    historyView={entries,metrics:{byId},nativeReady:ledger.ready,nativeLoading:ledger.loading,nativeFailed:ledger.failed,nativeMetricsReady:ledger.metrics.ready,demoState:demo.state};
+    renderHistoryRows();
+  }
+  async function metricResult(records){
+    try{return await bounded(signal=>fetchHistoryMetrics(records,signal))}
+    catch{return {ready:false,byId:new Map()}}
+  }
+  async function showDemoHistory(records,currentRecord,supabaseSynced,demoTracking,generation) {
+    const entries=Array.isArray(records)?records:[currentRecord].filter(Boolean);
+    const metrics=await metricResult(entries);
+    if(generation!==demoGeneration)return;
     if(demoTracking?.complete===true&&entries.some(r=>r.id===demoTracking.id&&r.trackingAllowed===true&&r.templateKey==='demo-tracking-2026')){
       const m=metrics.byId.get(demoTracking.id);
       if(m){m.demoTrackingReady=true;const seen=new Set(m.events.map(e=>e.provider_event_id));for(const e of demoTracking.events||[]){if(e.resendId===demoTracking.id&&['email.opened','email.clicked'].includes(e.eventType)&&!seen.has(e.providerEventId)){seen.add(e.providerEventId);m.events.push({provider_event_id:e.providerEventId,event_type:e.eventType,occurred_at:e.occurredAt,click_target:e.clickTarget});}}}
     }
-    historyView={entries,metrics,supabaseSynced,nativeReady:native.ready};renderHistoryRows();
+    demo={records:entries,metrics,state:supabaseSynced?'ready':'partial'};
+    // Existing one-time demo send stays blocked until its history is actually verified.
+    demoSent=currentRecord?.status==='accepted'||ledger.records.some(r=>r.templateKey==='demo-welcome-v2'&&r.status==='accepted');
+    demoHistoryVerified=true;$('testEmail').disabled=demoSent||!demoAddress;
+    refreshHistoryView();
+  }
+  async function loadDemoHistory(){
+    const generation=++demoGeneration;
+    demo.state='loading';demoHistoryVerified=false;$('testEmail').disabled=true;
+    refreshHistoryView();
+    try{
+      const out=await bounded(signal=>requestEmail('history',signal));
+      await showDemoHistory(out.records,out.record,out.supabaseSynced,out.demoTracking,generation);
+    }catch{
+      if(generation!==demoGeneration)return;
+      demo.state='failed';refreshHistoryView();
+    }
   }
   const displayDate=v=>v?new Date(v).toLocaleString('es-ES'):'—';
   const deliveryStatuses={accepted:'Aceptado por Resend',delivered:'Entregado',bounced:'Rebotado',failed:'Fallido',suppressed:'Suprimido',pending:'Pendiente',unknown:'No confirmado',cancelled:'Cancelado',sending:'Enviando'};
   function emptyState(message){const p=document.createElement('p');p.className='empty-state';p.textContent=message;return p;}
   function measured(record,type,metrics){
     const m=metrics.byId.get(record.id);
-    return (m?.demoTrackingReady===true||(metrics.ready&&m?.communication?.tracking_allowed===true))?m.events.filter(e=>e.event_type===type).length:null;
+    return (m?.demoTrackingReady===true||(m?.ready&&m?.communication?.tracking_allowed===true))?m.events.filter(e=>e.event_type===type).length:null;
   }
   function recipientFilter(records,metrics){
     const raw=$('minOpens').value,minimum=raw===''?null:Number(raw);const order=$('historySort').value;
@@ -178,7 +227,7 @@
       const delivered=events.find(e=>e.event_type==='email.delivered');
       const opened=events.filter(e=>e.event_type==='email.opened');
       const clicked=events.filter(e=>e.event_type==='email.clicked');
-      const tracked=m.demoTrackingReady===true||(metrics.ready&&m.communication?.tracking_allowed===true);
+      const tracked=m.demoTrackingReady===true||(m.ready&&m.communication?.tracking_allowed===true);
       const interactions=[...opened,...clicked].sort((a,b)=>Date.parse(b.occurred_at)-Date.parse(a.occurred_at));
       cell(tr,date(m.communication?.sent_at||record.acceptedAt||record.startedAt));const delayed=(m.communication?.status||record.status)==='accepted'&&events.some(e=>e.event_type==='email.delivery_delayed');cell(tr,delayed?'Entrega demorada':statuses[m.communication?.status||record.status]||'Pendiente de verificar');
       const deliveryState=m.communication?.status||record.status;
@@ -239,23 +288,35 @@
   }
   function renderHistoryRows(){
     if(!historyView)return;
-    const {entries,metrics,supabaseSynced,nativeReady}=historyView,container=$('campaignCards');
+    const {entries,metrics,nativeReady,nativeLoading,nativeFailed,nativeMetricsReady,demoState}=historyView,container=$('campaignCards');
     const open=new Set([...container.querySelectorAll('details.campaign-block[open]')].map(el=>el.dataset.broadcastId));
     container.replaceChildren();
     const groups=new Map(),tests=[];
     for(const r of entries){if(r.nativeBroadcastId){if(!groups.has(r.nativeBroadcastId))groups.set(r.nativeBroadcastId,[]);groups.get(r.nativeBroadcastId).push(r);}else{tests.push(r)}}
     for(const [id,records] of groups)container.append(renderCampaignCard(id,records,metrics,open.has(id)));
-    if(!groups.size)container.append(emptyState(nativeReady?'No hay campañas registradas.':'No se pudieron verificar las campañas.'));
+    if(!groups.size)container.append(emptyState(nativeLoading?'Consultando campañas en Supabase…':nativeReady?'No hay campañas registradas.':'No se pudieron verificar las campañas. Pulsa Actualizar historial.'));
     const shown=recipientFilter(tests,metrics);
     write('testCount','('+tests.length+')');renderRecipientRows(shown,$('historyRows'),metrics);
-    write('historyStatus',groups.size+' campaña(s) · '+(entries.length-tests.length)+' destinatario(s) de campañas. '+(supabaseSynced?'Historial sincronizado con Supabase.':'Sincronización Supabase pendiente. ')+(metrics.ready?' Eventos consultados; sin eventos no equivale a no lectura.':' Métricas aún no verificadas.')+(nativeReady?' Campañas nativas consultadas.':' Campañas nativas no verificadas completamente.'));
+    write('historyStatus',groups.size+' campaña(s) · '+(entries.length-tests.length)+' destinatario(s) de campañas. '+(nativeLoading?'Consultando Supabase…':nativeFailed?'No se pudo actualizar Supabase. Se muestran los últimos datos disponibles; pulsa Actualizar historial.':nativeReady?'Campañas consultadas en Supabase.':'Consulta parcial de campañas.')+(nativeMetricsReady?' Eventos consultados; sin eventos no equivale a no lectura.':' Métricas aún no verificadas.'));
+    write('demoHistoryStatus',demoState==='loading'?'Consultando historial adicional de pruebas…':demoState==='failed'?'Historial adicional de pruebas no disponible. Las comunicaciones registradas en Supabase se mantienen.':demoState==='partial'?'Historial de pruebas parcialmente sincronizado.':'Historial adicional de pruebas consultado.');
   }
-  async function loadHistory(){const button=$('refreshHistory');button.disabled=true;try{const out=await requestEmail('history');await showHistory(out.records,out.record,out.supabaseSynced,out.demoTracking)}catch{write('historyStatus','Historial no disponible todavía. No se confirma ningún envío.');}finally{button.disabled=false}}
+  async function loadHistory(){
+    const button=$('refreshHistory');if(button.disabled)return;button.disabled=true;
+    ledger.loading=true;ledger.failed=false;refreshHistoryView();
+    // Independent authenticated reads: neither the audience nor the demo endpoint gates campaigns.
+    void loadDemoHistory();
+    try{
+      const result=await bounded(fetchLedger);
+      ledger={...result,metrics:{ready:false,byId:new Map()},loading:true,failed:false};refreshHistoryView();
+      ledger.metrics=await metricResult(ledger.records);
+    }catch{ledger.failed=true;ledger.ready=false;}
+    finally{ledger.loading=false;button.disabled=false;refreshHistoryView();}
+  }
   async function sendTest() {
-    if(!demoAddress||demoSent)return;
+    if(!demoAddress||demoSent||!demoHistoryVerified)return;
     const button=$('testEmail');button.disabled=true;write('testEmailStatus','Enviando prueba interna a Resend…');
     try {
-      const result=await requestEmail('send-template-v2');if(!result.id||!result.record)throw new Error('No confirmado');await showHistory(result.records,result.record,result.supabaseSynced);
+      const result=await requestEmail('send-template-v2');if(!result.id||!result.record)throw new Error('No confirmado');await showDemoHistory(result.records,result.record,result.supabaseSynced,null,++demoGeneration);
       write('testEmailStatus','Aceptado por Resend y registrado · comprueba tu Gmail demo.');
     } catch(e){write('testEmailStatus','No confirmado: '+e.message+' · revisa Resend antes de reintentar.');button.disabled=false}
   }
@@ -298,7 +359,7 @@
       $('simulate').addEventListener('click',simulate);$('contactSearch').addEventListener('input',resetPage);$('tierFilter').addEventListener('change',resetPage);$('accountFilter').addEventListener('change',resetPage);$('consentFilter').addEventListener('change',resetPage);
       $('contactPrev').addEventListener('click',()=>{contactPage--;renderTable()});$('contactNext').addEventListener('click',()=>{contactPage++;renderTable()});
       document.querySelectorAll('.sort-head').forEach(b=>b.addEventListener('click',()=>{if(sortKey===b.dataset.sort)sortDirection*=-1;else{sortKey=b.dataset.sort;sortDirection=1}sortHeads();resetPage()}));sortHeads();$('testEmail').addEventListener('click',sendTest);$('refreshHistory').addEventListener('click',loadHistory);$('minOpens').addEventListener('input',renderHistoryRows);$('historySort').addEventListener('change',renderHistoryRows);
-      await simulate();await loadHistory();
+      await Promise.all([simulate(),loadHistory()]);
     } catch (e) {
       current=[];$('crm').hidden=true;$('status').classList.add('error');
       write('status','Acceso reservado. Abre primero el Control Center con tu sesión de administrador.');
