@@ -8,10 +8,17 @@ const { chromium }=require('playwright');
 const root=path.join(__dirname,'..');
 const files={'/': ['text/html',fs.readFileSync(path.join(root,'index.html'))],
   '/admin/marketing/crm-workflow.js':['application/javascript',fs.readFileSync(path.join(root,'crm-workflow.js'))]};
-const profiles=Array.from({length:63},(_,i)=>({id:'person-'+i,email:'person'+i+'@example.invalid',display_name:'Persona '+i,plan:'free',blocked:false}));
+const profiles=Array.from({length:63},(_,i)=>({id:'person-'+i,email:'person'+i+'@example.invalid',display_name:'Persona '+i,plan:'free',blocked:i===4}));
 const campaigns=Array.from({length:4},(_,i)=>({resend_id:'campaign-'+i,recipient_email:'person'+i+'@example.invalid',template_key:'resend-broadcast:'+(i<3?'first':'second'),subject:i<3?'Campaña de enero':'Campaña de diciembre',body_text:'Mensaje de prueba',status:['delivered','bounced','accepted','delivered'][i],sent_at:i<3?'2026-12-31T14:00:00Z':'2026-12-25T10:00:00Z',created_at:i<3?'2026-12-31T14:00:00Z':'2026-12-25T10:00:00Z'}));
 const demos=[{id:'demo1',recipient:'demo@example.invalid',subject:'Prueba interna',text:'Hola',status:'accepted',acceptedAt:'2026-12-31T15:00:00Z'}];
-const preferences=[{email:profiles[1].email,status:'subscribed',consent_at:'2026-12-01T10:00:00Z'},{email:profiles[2].email,status:'unsubscribed'}];
+const preferences=[
+ {email:profiles[1].email,status:'subscribed',consent_at:'2026-12-01T10:00:00Z',source:'owner_email_attestation'},
+ {email:profiles[2].email,status:'unsubscribed'},
+ ...profiles.slice(3,61).map(p=>({email:p.email,user_id:p.id,status:'subscribed',source:'owner_email_attestation',consent_at:null})),
+ {email:'old@example.invalid',user_id:profiles[60].id,status:'unsubscribed'},
+ {email:profiles[61].email,status:'subscribed',source:'owner_email_attestation_other',consent_at:null},
+ {email:profiles[62].email,status:'subscribed',source:'owner_email_attestation',consent_at:''}
+];
 const fixture={profiles,academy_subscriptions:[],cdl_marketing_contact_preferences:preferences,cdl_marketing_communications:campaigns,cdl_marketing_events:[]};
 const server=http.createServer((req,res)=>{const file=files[new URL(req.url,'http://localhost').pathname];if(file){res.writeHead(200,{'Content-Type':file[0]});res.end(file[1]);}else{res.writeHead(404);res.end();}});
 async function run(){
@@ -57,6 +64,25 @@ async function run(){
    assert.equal(await page.locator('#contactRows tr').count(),25);
    assert.equal(await page.locator('#consentedCount').innerText(),'1');
    assert.equal(await page.locator('#eligible').innerText(),'0');
+   assert.equal(await page.locator('#historicalCount').innerText(),'57');
+   assert.equal(await page.locator('#optoutCount').innerText(),'2');
+   await page.locator('#consentFilter').selectOption('historical');
+   assert.match(await page.locator('#contactPageStatus').innerText(),/de 57 contactos/);
+   await page.locator('#contactSearch').fill('Persona 4');
+   const blocked=page.locator('#contactRows tr').filter({hasText:'person4@example.invalid'});
+   assert.match(await blocked.innerText(),/Permiso histórico documentado/);
+   assert.match(await blocked.innerText(),/Excluir bloqueado/);
+   await page.locator('#contactSearch').fill('');
+   await page.locator('#consentFilter').selectOption('subscribed');
+   assert.equal(await page.locator('#contactRows tr').count(),1);
+   assert.match(await page.locator('#contactRows').innerText(),/Consentimiento verificado \(fechado\)/);
+   await page.locator('#consentFilter').selectOption('unknown');
+   assert.equal(await page.locator('#contactRows tr').count(),3);
+   await page.locator('#consentFilter').selectOption('unsubscribed');
+   assert.equal(await page.locator('#contactRows tr').count(),2);
+   assert.match(await page.locator('#contactRows').innerText(),/person60@example.invalid/);
+   assert.doesNotMatch(await page.locator('#contactRows').innerText(),/Permiso histórico documentado/);
+   await page.locator('#consentFilter').selectOption('');
    await page.locator('#contactNext').click();
    assert.match(await page.locator('#contactPageStatus').innerText(),/26–50 de 63/);
    await page.locator('#contactSearch').fill('Persona 11');

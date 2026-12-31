@@ -13,7 +13,7 @@
   const contactPageSize=25;let contactPage=0;
   const collator=new Intl.Collator("es",{sensitivity:"base",numeric:true});
   const account=u=>u.own?"Administrador":u.blocked?"Bloqueada":"No bloqueada";
-  const consentLabel=u=>u.consent==='unsubscribed'?'Baja comercial':u.consent==='subscribed'?'Consentimiento verificado':'No verificado';
+  const consentLabel=u=>({unsubscribed:'Baja comercial',subscribed:'Consentimiento verificado (fechado)',historical:'Permiso histórico documentado',unknown:'No verificado'})[u.consentDisplay];
   const action=u=>u.consent==='unsubscribed'?'Excluir comunicaciones':u.own?"Excluir cuenta interna":u.blocked?"Excluir bloqueado":u.potential?"Validar consentimiento":"Sin envío";
   const sortValue=u=>sortKey==="account"?account(u):sortKey==="action"?action(u):sortKey==="consent"?consentLabel(u):u[sortKey];
   function sortHeads(){document.querySelectorAll(".sort-head").forEach(b=>{const active=b.dataset.sort===sortKey;b.parentElement.setAttribute("aria-sort",active?(sortDirection===1?"ascending":"descending"):"none");b.querySelector("span").textContent=active?(sortDirection===1?"↑":"↓"):"↕";});}
@@ -32,7 +32,9 @@
       const tier = tierFor(p, byId);
       const name = [p.display_name,p.full_name,p.name].find(v=>v && String(v).trim()) || String(p.email || '').split('@')[0] || 'Sin nombre';
       const pref=prefsByEmail.get(clean(p.email));const consent=droppedIds.has(p.id)||pref?.status==='unsubscribed'?'unsubscribed':pref?.status==='subscribed'&&pref.consent_at?'subscribed':'unknown';
-      return {id:p.id,name:String(name),email:String(p.email||''),tier,consent,blocked:p.blocked===true,own:p.id===ownId,
+      // Display-only distinction: do not infer a consent date or alter eligibility. A recorded opt-out always wins.
+      const consentDisplay=consent==='unknown'&&pref?.status==='subscribed'&&pref.consent_at===null&&pref.source==='owner_email_attestation'?'historical':consent;
+      return {id:p.id,name:String(name),email:String(p.email||''),tier,consent,consentDisplay,blocked:p.blocked===true,own:p.id===ownId,
         // Conservatively exclude ambiguous plans and ambiguous account status from candidate pool.
         potential: consent!=='unsubscribed' && p.id !== ownId && p.blocked === false && tier === 'freemium' && ['free','freemium'].includes(clean(p.plan))
           && !['paid','pro','premium','ultra','active'].includes(clean(p.subscription_status))};
@@ -46,7 +48,7 @@
     const body=$('contactRows'); body.replaceChildren();
     const q=clean($('contactSearch').value), tier=$('tierFilter').value;
     const accountState=$('accountFilter').value, consentState=$('consentFilter').value;
-    const visible=current.filter(u=>(!q||clean(u.name+' '+u.email).includes(q))&&(!tier||u.tier===tier)&&(!consentState||u.consent===consentState)&&(!accountState||(accountState==='admin'?u.own:accountState==='blocked'?u.blocked:!u.blocked&&!u.own))).sort((a,b)=>sortDirection*collator.compare(String(sortValue(a)||''),String(sortValue(b)||'')));
+    const visible=current.filter(u=>(!q||clean(u.name+' '+u.email).includes(q))&&(!tier||u.tier===tier)&&(!consentState||u.consentDisplay===consentState)&&(!accountState||(accountState==='admin'?u.own:accountState==='blocked'?u.blocked:!u.blocked&&!u.own))).sort((a,b)=>sortDirection*collator.compare(String(sortValue(a)||''),String(sortValue(b)||'')));
     const fragment=document.createDocumentFragment();
     const pages=Math.max(1,Math.ceil(visible.length/contactPageSize));
     contactPage=Math.max(0,Math.min(contactPage,pages-1));
@@ -58,7 +60,7 @@
       cell(tr,u.name);cell(tr,u.email||'—');
       const level=cell(tr,'');const tag=document.createElement('span');tag.className='tier '+u.tier;tag.textContent=u.tier.charAt(0).toUpperCase()+u.tier.slice(1);level.append(tag);
       cell(tr,account(u));
-      cell(tr,consentLabel(u),u.consent==='unsubscribed'?'optout':u.consent==='subscribed'?'subscribed':'state-chip');
+      cell(tr,consentLabel(u),u.consent==='unsubscribed'?'optout':u.blocked?'state-chip':u.consentDisplay==='subscribed'?'subscribed':u.consentDisplay==='historical'?'historical-permission':'state-chip');
       const actionCell=cell(tr,action(u));
       if(preferencesReady&&u.email&&!u.own&&u.consent!=='unsubscribed'){
         const button=document.createElement('button');button.type='button';button.className='optout-action';button.textContent='Registrar baja';button.disabled=optoutBusy;button.addEventListener('click',()=>registerOptout(u));actionCell.append(button);
@@ -271,12 +273,12 @@
       ]);
       preferencesReady=preferenceResult.ok;const out = report(profiles, academy, id,preferenceResult.rows);current=out.users;renderTable();await findDemo();
       write('prefStatus',preferencesReady?'✓ Preferencias CRM conectadas a Supabase':'Preferencias no verificadas: campañas bloqueadas.');
-      write('optoutCount',preferencesReady?number.format(current.filter(u=>u.consent==='unsubscribed').length):'—');write('consentedCount',preferencesReady?number.format(current.filter(u=>u.consent==='subscribed').length):'—');
+      write('optoutCount',preferencesReady?number.format(current.filter(u=>u.consent==='unsubscribed').length):'—');write('consentedCount',preferencesReady?number.format(current.filter(u=>u.consentDisplay==='subscribed').length):'—');write('historicalCount',preferencesReady?number.format(current.filter(u=>u.consentDisplay==='historical').length):'—');
       write('profiles',number.format(out.profiles));write('candidates',number.format(out.candidates));write('eligible','0');
       write('runStatus','Tabla actualizada · simulación finalizada · no se envió ningún correo.');
       write('log',new Date().toLocaleString('es-ES')+' · Perfiles visibles: '+out.profiles+' · Potenciales: '+out.candidates+' · Envíos permitidos: 0');
     } catch (e) {
-      current=[];preferencesReady=false;renderTable();write('optoutCount','—');write('consentedCount','—');write('prefStatus','Sin conexión verificada.');write('profiles','—');write('candidates','—');write('eligible','0');
+      current=[];preferencesReady=false;renderTable();write('optoutCount','—');write('consentedCount','—');write('historicalCount','—');write('prefStatus','Sin conexión verificada.');write('profiles','—');write('candidates','—');write('eligible','0');
       write('runStatus','No se completó la consulta. Revisa sesión o permisos.');write('log','Sin resultados verificados. No se envió nada.');
     } finally {busy=false;$('simulate').disabled=false}
   }
